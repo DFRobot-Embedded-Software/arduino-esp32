@@ -26,6 +26,14 @@
  *  Available when @c SOC_USB_OTG_SUPPORTED and @c CONFIG_TINYUSB_AUDIO_ENABLED
  *  are enabled. Uses TinyUSB UAC1 (full-speed) or UAC2 (high-speed) depending
  *  on the build configuration.
+ *
+ *  Multiple discrete sample rates are an opt-in feature
+ *  because they increase flash usage noticeably. Define @c UAC_USE_MULTIPLE_RATES
+ *  to enable them. The macro must be visible when compiling both the sketch
+ *  and the USBAudioCard library sources, so add it to the sketch's
+ *  @c build_opt.h (e.g. @c -DUAC_USE_MULTIPLE_RATES) or to the platform's
+ *  build flags; defining it at the top of the .ino only affects the sketch
+ *  itself, not the library sources.
  */
 
 ESP_EVENT_DECLARE_BASE(ARDUINO_USB_AUDIO_CARD_EVENTS);
@@ -101,9 +109,9 @@ typedef void (*arduino_usb_audio_card_data_handler_t)(void *data, uint16_t len);
 
 /** @brief USB composite audio device (UAC): speaker and/or microphone with volume/mute and events.
  *
- *  Construct with the desired sample rate, bit depth, and channel counts, then call
- *  begin() after USB is running. Use onData() to receive decoded playback data, write()
- *  to send microphone data, and onEvent() for host control changes.
+ *  Construct with the desired sample rate, bit depth, and channel counts before starting
+ *  USB, then call begin(). Use onData() to receive decoded playback data, write() to send
+ *  microphone data, and onEvent() for host control changes.
  */
 class USBAudioCard {
 public:
@@ -114,10 +122,63 @@ public:
    *  @param mic_channels    Microphone channel layout (@ref UAC_MIC_Channels).
    */
   USBAudioCard(uint32_t sample_rate, UAC_Bits_Per_Sample bps, UAC_SPK_Channels spk_channels = UAC_SPK_STEREO, UAC_MIC_Channels mic_channels = UAC_MIC_STEREO);
+#if defined(UAC_USE_MULTIPLE_RATES)
+  /**
+  *  @brief Maximum number of discrete sample rates the device can advertise.
+  *  Limited to 8 by the UAC1 descriptor cases provided by this implementation
+  *  and the TinyUSB macro expansion used to build the UAC1 format descriptor.
+  */
+  static constexpr uint8_t UAC_MAX_SAMPLE_RATES = 8;
+
+  /**
+  * @brief Maximum number of discrete sample rates supported by the current UAC2 implementation.
+  * Limited to 5 by TinyUSB's 64-byte audio control buffer used for Clock Source RANGE responses.
+  */
+  static constexpr uint8_t UAC2_MAX_SAMPLE_RATES = 5;
+
+  /**
+  *  @brief Creates the audio device configuration advertising multiple discrete sample rates.
+  *  @param sample_rates  Pointer to an array of supported sample rates in Hz, e.g. a local
+  *                       `uint32_t rates[] = {48000, 44100}`. The values are copied during
+  *                       construction, so the array does not need to outlive this call.
+  *                       Entries must be non-zero and unique, and may be in any order; the first
+  *                       entry becomes the initial rate. The largest rate is used to size the
+  *                       USB endpoints.
+  *  @param num_rates     Number of entries in @a sample_rates (1..UAC_MAX_SAMPLE_RATES).
+  *  @param bps           Bits per sample (@ref UAC_Bits_Per_Sample).
+  *  @param spk_channels  Speaker channel layout (@ref UAC_SPK_Channels).
+  *  @param mic_channels  Microphone channel layout (@ref UAC_MIC_Channels).
+  */
+  USBAudioCard(
+    const uint32_t *sample_rates, uint8_t num_rates, UAC_Bits_Per_Sample bps, UAC_SPK_Channels spk_channels = UAC_SPK_STEREO,
+    UAC_MIC_Channels mic_channels = UAC_MIC_STEREO
+  );
+#endif  // defined(UAC_USE_MULTIPLE_RATES)
   ~USBAudioCard();
 
+  /** @brief Use the USB frame clock to pace microphone PCM.
+   *
+   * Requires @c UAC_USE_SYNCHRONOUS_MIC in the sketch's build_opt.h. Call before
+   * USB starts, on a mic-only card with mono 16-bit PCM and one sample rate
+   * from 8 to 48 kHz. The rate must give an integer number of samples per
+   * USB service interval: divisible by 1000 Hz for full-speed ports and by
+   * 8000 Hz for high-speed ports.
+   * Call write() from a single producer task. The queue compensates for small
+   * differences between the USB and source clocks and sends silence until PCM
+   * is ready. This mode reserves TinyUSB's audio IN completion and device event callbacks.
+   *
+   * @return @c true if supported and enabled, @c false otherwise.
+   */
+  bool enableSynchronousMic();
+
+  /** @brief Sets the speaker receive task's stack size in bytes (default: 8192).
+   *  Call before @ref begin or after @ref end. The setter ignores zero and
+   *  leaves the stack size unchanged while the task is running.
+   */
+  void setTaskStackSize(uint32_t size);
+
   /** @brief Allocates buffers and starts the speaker receive task if a speaker path exists.
-   *  @return @c true on success, @c false if allocation or task creation failed.
+   *  @return @c true on success, @c false if the card is unregistered or allocation or task creation failed.
    */
   bool begin();
   /** @brief Stops the receive task and frees speaker buffers. */
@@ -186,6 +247,7 @@ public:
   void onEvent(arduino_usb_audio_card_event_t event, esp_event_handler_t callback);
 
 private:
+  uint32_t _rxTaskStackSize = 8192;
 };
 
 #endif /* CONFIG_TINYUSB_AUDIO_ENABLED */

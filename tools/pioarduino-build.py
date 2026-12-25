@@ -25,7 +25,6 @@ http://arduino.cc/en/Reference/HomePage
 # Extends: https://github.com/pioarduino/platform-espressif32/blob/develop/builder/main.py
 
 from os.path import abspath, basename, isdir, isfile, join
-from copy import deepcopy
 from SCons.Script import DefaultEnvironment, SConscript
 
 env = DefaultEnvironment()
@@ -166,6 +165,18 @@ SConscript(
     )
 )
 
+# Keep Hosted startup code out of sketches that never reference Hosted.
+if chip_variant in ("esp32p4", "esp32p4_es"):
+    sdk_libs = env.Flatten(env.get("LIBS", []))
+    hosted = "-lespressif__esp_hosted"
+    wrapped_hosted = ["-Wl,--whole-archive", hosted, "-Wl,--no-whole-archive"]
+    for i in range(len(sdk_libs) - 2):
+        if sdk_libs[i : i + 3] == wrapped_hosted:
+            sdk_libs[i : i + 3] = [hosted]
+            env.Replace(LIBS=sdk_libs)
+            env.AppendUnique(LINKFLAGS=["-Wl,--wrap=esp_wifi_remote_init"])
+            break
+
 #
 # Additional flags specific to Arduino core (not based on IDF)
 #
@@ -212,13 +223,14 @@ env.Prepend(LIBS=libs)
 #
 
 env.Append(
+    ELF2BINFLAGS=["--elf-sha256-offset", "0xb0"],
     LIBSOURCE_DIRS=[join(FRAMEWORK_DIR, "libraries")],
     FLASH_EXTRA_IMAGES=[
         (
             (
                 "0x1000"
                 if build_mcu in ["esp32", "esp32s2"]
-                else ("0x2000" if build_mcu in ["esp32p4", "esp32c5"] else "0x0000")
+                else ("0x2000" if build_mcu in ["esp32p4", "esp32c5", "esp32s31"] else "0x0000")
             ),
             get_bootloader_image(variants_dir),
         ),
@@ -253,11 +265,3 @@ partition_table = env.Command(
     ),
 )
 env.Depends("$BUILD_DIR/$PROGNAME$PROGSUFFIX", partition_table)
-
-#
-#  Adjust the `esptoolpy` command in the `ElfToBin` builder with firmware checksum offset
-#
-
-action = deepcopy(env["BUILDERS"]["ElfToBin"].action)
-action.cmd_list = env["BUILDERS"]["ElfToBin"].action.cmd_list.replace("-o", "--elf-sha256-offset 0xb0 -o")
-env["BUILDERS"]["ElfToBin"].action = action

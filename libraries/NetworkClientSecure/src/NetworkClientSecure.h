@@ -41,6 +41,7 @@ protected:
   const char *_pskIdent;  // identity for PSK cipher suites
   const char *_psKey;     // key in hex for PSK cipher suites
   const char **_alpn_protos;
+  const int *_cipher_list;
   bool _use_ca_bundle;
 
 public:
@@ -79,6 +80,22 @@ public:
   bool verify(const char *fingerprint, const char *domain_name);
   void setHandshakeTimeout(unsigned long handshake_timeout);
   void setAlpnProtocols(const char **alpn_protos);
+  /**
+   * Restrict the TLS ciphersuites offered during the handshake.
+   *
+   * @param ciphersuites A 0-terminated array of mbedTLS ciphersuite IDs (`MBEDTLS_TLS_*` for TLS 1.2,
+   *                      `MBEDTLS_TLS1_3_*` for TLS 1.3), or `nullptr`
+   *                      to restore mbedTLS's default list. The array is not copied: it must remain
+   *                      valid for as long as this client may (re)connect, e.g. a `static` or global
+   *                      array, the same requirement as `setAlpnProtocols()` and `setCACert()`.
+   *
+   * When both versions are enabled in mbedTLS, a list with usable suites for only one version
+   * restricts negotiation to that version. Unsupported IDs are ignored; a list with no usable
+   * suites fails the handshake. A restrictive list can also exclude suites needed for PSK.
+   */
+  void setCiphers(const int *ciphersuites);
+
+  void useBuiltinCACertBundle();  // Mozilla CA bundle; ~70 KB of flash, linked only when called
 
   // Certain protocols start in plain-text; and then have the client
   // give some STARTSSL command to `upgrade' the connection to TLS
@@ -93,6 +110,11 @@ public:
     return _stillinPlainStart;
   };
   int startTLS();
+
+  /** Return the negotiated TLS version (e.g. "TLSv1.3"), or nullptr without an established TLS session. */
+  const char *getProtocolVersion() const;
+  /** Return the negotiated ciphersuite name, or nullptr without an established TLS session. */
+  const char *getCipherSuite() const;
 
   const mbedtls_x509_crt *getPeerCertificate() {
     return mbedtls_ssl_get_peer_cert(&sslclient->ssl_ctx);

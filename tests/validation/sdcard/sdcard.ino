@@ -8,13 +8,12 @@
 #include <functional>
 #include <string>
 #include <memory>
+#include "soc/soc_caps.h"
 
-#if defined(CONFIG_IDF_TARGET_ESP32P4) || defined(CONFIG_IDF_TARGET_ESP32S2) || defined(CONFIG_IDF_TARGET_ESP32S3)
-#define SPI_COUNT_MAX 2
-#elif defined(CONFIG_IDF_TARGET_ESP32C2) || defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32C6) || defined(CONFIG_IDF_TARGET_ESP32H2)
-#define SPI_COUNT_MAX 1
+#if defined(CONFIG_IDF_TARGET_ESP32)
+#define SPI_COUNT_MAX (VSPI + 1)  // ESP32 uses the legacy SPI bus numbering.
 #else
-#define SPI_COUNT_MAX 4  // ESP32
+#define SPI_COUNT_MAX (SOC_SPI_PERIPH_NUM - 1)  // Exclude the flash controller.
 #endif
 
 #define MAX_FILES 5
@@ -109,6 +108,26 @@ void test_sd_basic(void) {
     SPITestConfig &config = *ref;
     config.begin();
     TEST_ASSERT_TRUE_MESSAGE(config.sd->exists("/"), "Root directory should exist");
+
+    File f = config.sd->open("/basic_test.txt", FILE_WRITE);
+    TEST_ASSERT_TRUE_MESSAGE(f, "Failed to open file for write");
+    size_t written = f.print("SD_OK");
+    TEST_ASSERT_EQUAL(5, written);
+    f.close();
+
+    f = config.sd->open("/basic_test.txt", FILE_READ);
+    TEST_ASSERT_TRUE_MESSAGE(f, "Failed to open file for read");
+    String content = f.readString();
+    TEST_ASSERT_EQUAL_STRING("SD_OK", content.c_str());
+    f.close();
+
+    TEST_ASSERT_TRUE(config.sd->remove("/basic_test.txt"));
+
+    uint64_t totalBytes = config.sd->totalBytes();
+    TEST_ASSERT_GREATER_THAN(0, totalBytes);
+    uint64_t usedBytes = config.sd->usedBytes();
+    TEST_ASSERT_LESS_OR_EQUAL(totalBytes, usedBytes);
+
     config.end();
   }
 }
@@ -522,6 +541,12 @@ void setup() {
 // ESP32 uses FSPI for the flash memory (for tests we use VSPI)
 #undef FSPI
 #define FSPI VSPI
+#elif defined(CONFIG_IDF_TARGET_ESP32S31)
+// Second SD card on S31 pins exposed by the Wokwi board.
+#define SD2_SCK  42
+#define SD2_MISO 43
+#define SD2_MOSI 44
+#define SD2_SS   45
 #else
 #define SD2_SCK  1
 #define SD2_MISO 2

@@ -26,6 +26,13 @@
 #include <math.h>
 #endif
 
+#include "esp_idf_version.h"
+#if ESP_IDF_VERSION < ESP_IDF_VERSION_VAL(6, 1, 0)
+#define LEDC_LL_GET_HW_FN() LEDC_LL_GET_HW()
+#else
+#define LEDC_LL_GET_HW_FN() LEDC_LL_GET_HW(0)
+#endif
+
 #ifdef SOC_LEDC_SUPPORT_HS_MODE
 #define LEDC_CHANNELS (SOC_LEDC_CHANNEL_NUM << 1)
 #else
@@ -252,7 +259,6 @@ bool ledcAttachChannel(uint8_t pin, uint32_t freq, uint8_t resolution, uint8_t c
     ledc_channel.speed_mode = group;
     ledc_channel.channel = (channel % SOC_LEDC_CHANNEL_NUM);
     ledc_channel.timer_sel = timer;
-    ledc_channel.intr_type = LEDC_INTR_DISABLE;
     ledc_channel.gpio_num = pin;
     ledc_channel.duty = duty;
     ledc_channel.hpoint = 0;
@@ -272,7 +278,7 @@ bool ledcAttachChannel(uint8_t pin, uint32_t freq, uint8_t resolution, uint8_t c
   //get resolution of selected channel when used
   if (channel_used) {
     uint32_t channel_resolution = 0;
-    ledc_ll_get_duty_resolution(LEDC_LL_GET_HW(), group, timer, &channel_resolution);
+    ledc_ll_get_duty_resolution(LEDC_LL_GET_HW_FN(), group, timer, &channel_resolution);
     log_i("Channel %u frequency: %" PRIu32 ", resolution: %" PRIu32, channel, ledc_get_freq(group, timer), channel_resolution);
     handle->channel_resolution = (uint8_t)channel_resolution;
   } else {
@@ -332,12 +338,11 @@ bool ledcWrite(uint8_t pin, uint32_t duty) {
   if (bus != NULL) {
 
     uint8_t group = (bus->channel / SOC_LEDC_CHANNEL_NUM), channel = (bus->channel % SOC_LEDC_CHANNEL_NUM);
+    uint32_t max_duty = (1U << bus->channel_resolution);  // Max LEDC duty [0, 2^resolution]
 
-    //Fixing if all bits in resolution is set = LEDC FULL ON
-    uint32_t max_duty = (1 << bus->channel_resolution) - 1;
-
-    if ((duty == max_duty) && (max_duty != 1)) {
-      duty = max_duty + 1;
+    if (duty > max_duty) {
+      log_w("Target duty %" PRIu32 " was adjusted to the maximum duty %" PRIu32, duty, max_duty);
+      duty = max_duty;
     }
 
     if (ledc_set_duty(group, channel, duty) != ESP_OK) {
@@ -364,16 +369,15 @@ bool ledcWriteChannel(uint8_t channel, uint32_t duty) {
   ledc_timer_t timer;
 
   // Get the actual timer being used by this channel
-  ledc_ll_get_channel_timer(LEDC_LL_GET_HW(), group, (channel % SOC_LEDC_CHANNEL_NUM), &timer);
+  ledc_ll_get_channel_timer(LEDC_LL_GET_HW_FN(), group, (channel % SOC_LEDC_CHANNEL_NUM), &timer);
 
-  //Fixing if all bits in resolution is set = LEDC FULL ON
   uint32_t resolution = 0;
-  ledc_ll_get_duty_resolution(LEDC_LL_GET_HW(), group, timer, &resolution);
+  ledc_ll_get_duty_resolution(LEDC_LL_GET_HW_FN(), group, timer, &resolution);
+  uint32_t max_duty = (1U << resolution);  // Max LEDC duty [0, 2^resolution]
 
-  uint32_t max_duty = (1 << resolution) - 1;
-
-  if ((duty == max_duty) && (max_duty != 1)) {
-    duty = max_duty + 1;
+  if (duty > max_duty) {
+    log_w("Target duty %" PRIu32 " was adjusted to the maximum duty %" PRIu32, duty, max_duty);
+    duty = max_duty;
   }
 
   if (ledc_set_duty(group, channel, duty) != ESP_OK) {
@@ -437,14 +441,14 @@ uint32_t ledcWriteTone(uint8_t pin, uint32_t freq) {
 
     bus->freq_hz = freq;
     uint32_t res_freq = ledc_get_freq(group, bus->timer_num);
-    ledcWrite(pin, 0x1FF);
+    ledcWrite(pin, 0x200);  // LEDC 50% duty is 2^10 / 2 = 0x200
     return res_freq;
   }
   return 0;
 }
 
 uint32_t ledcWriteNote(uint8_t pin, note_t note, uint8_t octave) {
-  const uint16_t noteFrequencyBase[12] = {//   C        C#       D        Eb       E        F       F#        G       G#        A       Bb        B
+  const uint16_t noteFrequencyBase[12] = {// C   C#     D    Eb    E     F     F#    G     G#    A     Bb     B
                                           4186, 4435, 4699, 4978, 5274, 5588, 5920, 6272, 6645, 7040, 7459, 7902
   };
 
@@ -503,7 +507,11 @@ bool ledcOutputInvert(uint8_t pin, bool out_invert) {
   if (bus != NULL) {
     gpio_set_level(pin, out_invert);
 
-#ifdef CONFIG_IDF_TARGET_ESP32P4
+#ifdef CONFIG_IDF_TARGET_ESP32S31
+    //LEDC0_LS_SIG_OUT_PAD_OUT0_IDX 8 chans
+    //LEDC1_LS_SIG_OUT_PAD_OUT0_IDX 8 chans, but SOC_LEDC_CHANNEL_NUM is 8?
+    esp_rom_gpio_connect_out_signal(pin, LEDC0_LS_SIG_OUT_PAD_OUT0_IDX + ((bus->channel) % SOC_LEDC_CHANNEL_NUM), out_invert, 0);
+#elif CONFIG_IDF_TARGET_ESP32P4
     esp_rom_gpio_connect_out_signal(pin, LEDC_LS_SIG_OUT_PAD_OUT0_IDX + ((bus->channel) % SOC_LEDC_CHANNEL_NUM), out_invert, 0);
 #else
 #ifdef SOC_LEDC_SUPPORT_HS_MODE
@@ -560,6 +568,17 @@ static bool ledcFadeConfig(uint8_t pin, uint32_t start_duty, uint32_t target_dut
 #endif
     uint8_t group = (bus->channel / SOC_LEDC_CHANNEL_NUM), channel = (bus->channel % SOC_LEDC_CHANNEL_NUM);
 
+    uint32_t max_duty = (1U << bus->channel_resolution);  // Max LEDC duty [0, 2^resolution]
+
+    if (target_duty > max_duty) {
+      log_w("Final duty %" PRIu32 " was adjusted to the maximum duty %" PRIu32, target_duty, max_duty);
+      target_duty = max_duty;
+    }
+    if (start_duty > max_duty) {
+      log_w("Starting duty %" PRIu32 " was adjusted to the maximum duty %" PRIu32, start_duty, max_duty);
+      start_duty = max_duty;
+    }
+
     // Initialize fade service.
     if (!fade_initialized) {
       ledc_fade_func_install(0);
@@ -572,53 +591,71 @@ static bool ledcFadeConfig(uint8_t pin, uint32_t start_duty, uint32_t target_dut
     ledc_cbs_t callbacks = {.fade_cb = ledcFnWrapper};
     ledc_cb_register(group, channel, &callbacks, (void *)bus);
 
-    //Fixing if all bits in resolution is set = LEDC FULL ON
-    uint32_t max_duty = (1 << bus->channel_resolution) - 1;
-
-    if ((target_duty == max_duty) && (max_duty != 1)) {
-      target_duty = max_duty + 1;
-    } else if ((start_duty == max_duty) && (max_duty != 1)) {
-      start_duty = max_duty + 1;
-    }
-
 #if SOC_LEDC_SUPPORT_FADE_STOP
     ledc_fade_stop(group, channel);
 #endif
 
-    bool success = (ledc_set_duty_and_update(group, channel, start_duty, 0) == ESP_OK);
-    if (!success) {
+    if (ledc_set_duty_and_update(group, channel, start_duty, 0) != ESP_OK) {
       log_e("ledc_set_duty_and_update failed");
-    } else {
-      // The new duty takes effect on the next PWM cycle (TRM §35.3.3).
-      // Wait one full period (ceil ms) so the start duty is applied before fading.
-      // Read from hardware so the delay is correct regardless of clock-division
-      // rounding, shared timers, or already-used channels where bus->freq_hz
-      // may not match the actual timer frequency.
-      uint32_t actual_freq = ledc_get_freq(group, bus->timer_num);
-      if (actual_freq == 0) {
-        log_e("LEDC timer not running on pin %u", pin);
-        success = false;
-      } else {
-        delay((1000U + actual_freq - 1U) / actual_freq);
-        success = (ledc_set_fade_time_and_start(group, channel, target_duty, max_fade_time_ms, LEDC_FADE_NO_WAIT) == ESP_OK);
-        if (!success) {
-          log_e("ledc_set_fade_time_and_start failed");
-        }
+#ifndef SOC_LEDC_SUPPORT_FADE_STOP
+#if !CONFIG_DISABLE_HAL_LOCKS
+      if (bus->lock != NULL) {
+        xSemaphoreGive(bus->lock);
       }
+#endif
+#endif
+      return false;
     }
 
 #ifndef SOC_LEDC_SUPPORT_FADE_STOP
+    // ESP32-classic: wait for the start duty to latch before starting the fade.
+    // ledc_set_fade_time_and_start() and its ISR busy-wait on duty_start with
+    // interrupts disabled; an unlatched start duty corrupts the fade and trips
+    // interrupt watchdog. Abort if duty_start does not clear within the timeout.
+    uint32_t fade_freq = ledc_get_freq(group, bus->timer_num);
+    if (fade_freq == 0) {
+      log_e("LEDC timer not running on pin %u", pin);
 #if !CONFIG_DISABLE_HAL_LOCKS
-    if (!success && bus->lock != NULL) {
-      xSemaphoreGive(bus->lock);
+      if (bus->lock != NULL) {
+        xSemaphoreGive(bus->lock);
+      }
+#endif
+      return false;
+    }
+    // Timeout: two PWM periods (ceil ms) plus 5 ms margin. duty_start clears
+    // after one period; the extra period covers clock rounding and delay(1) steps.
+    uint32_t settle_timeout_ms = ((2000U + fade_freq - 1U) / fade_freq) + 5U;
+    uint32_t settle_start = millis();
+    while ((LEDC_LL_GET_HW_FN())->channel_group[group].channel[channel].conf1.duty_start) {
+      if (millis() - settle_start > settle_timeout_ms) {
+        log_e("LEDC pin %u: start duty did not latch within %u ms, aborting fade", pin, settle_timeout_ms);
+#if !CONFIG_DISABLE_HAL_LOCKS
+        if (bus->lock != NULL) {
+          xSemaphoreGive(bus->lock);
+        }
+#endif
+        return false;
+      }
+      delay(1);
     }
 #endif
-#endif
-    return success;
-  }
 
-  log_e("Pin %u is not attached to LEDC. Call ledcAttach first!", pin);
-  return false;
+    if (ledc_set_fade_time_and_start(group, channel, target_duty, max_fade_time_ms, LEDC_FADE_NO_WAIT) != ESP_OK) {
+      log_e("ledc_set_fade_time_and_start failed");
+#ifndef SOC_LEDC_SUPPORT_FADE_STOP
+#if !CONFIG_DISABLE_HAL_LOCKS
+      if (bus->lock != NULL) {
+        xSemaphoreGive(bus->lock);
+      }
+#endif
+#endif
+      return false;
+    }
+  } else {
+    log_e("Pin %u is not attached to LEDC. Call ledcAttach first!", pin);
+    return false;
+  }
+  return true;
 }
 
 bool ledcFade(uint8_t pin, uint32_t start_duty, uint32_t target_duty, int max_fade_time_ms) {
@@ -669,8 +706,8 @@ static uint32_t ledcGammaCorrection(uint32_t duty) {
     return 0;
   }
 
-  uint32_t max_duty = (1U << ledcGammaResolution) - 1;
-  if (duty >= (1U << ledcGammaResolution)) {
+  uint32_t max_duty = (1U << ledcGammaResolution);  // Max LEDC duty [0, 2^resolution]
+  if (duty >= max_duty) {
     return max_duty;
   }
 
@@ -737,6 +774,17 @@ static bool ledcFadeGammaConfig(uint8_t pin, uint32_t start_duty, uint32_t targe
     // Set the global resolution for gamma correction
     ledcGammaResolution = bus->channel_resolution;
 
+    // Clamp before IDF range-checks the raw endpoints. The gamma callback runs only after that check.
+    uint32_t max_duty = (1U << bus->channel_resolution);  // Max LEDC duty [0, 2^resolution]
+    if (target_duty > max_duty) {
+      log_w("Final duty %" PRIu32 " was adjusted to the maximum duty %" PRIu32, target_duty, max_duty);
+      target_duty = max_duty;
+    }
+    if (start_duty > max_duty) {
+      log_w("Starting duty %" PRIu32 " was adjusted to the maximum duty %" PRIu32, start_duty, max_duty);
+      start_duty = max_duty;
+    }
+
     // Fill multi-fade parameter list using ESP-IDF API
     esp_err_t err = ledc_fill_multi_fade_param_list(
       group, channel, start_duty, target_duty, linear_fade_segments, max_fade_time_ms, ledcGammaCorrection, SOC_LEDC_GAMMA_CURVE_FADE_RANGE_MAX, fade_params,
@@ -791,6 +839,10 @@ bool ledcFadeGammaWithInterruptArg(uint8_t pin, uint32_t start_duty, uint32_t ta
 static uint8_t analog_resolution = 8;
 static int analog_frequency = 1000;
 void analogWrite(uint8_t pin, int value) {
+  // Reject before any pin setup. A negative value must not detach another peripheral or attach LEDC.
+  if (value < 0) {
+    return;
+  }
   // Use ledc hardware for internal pins
   if (pin < SOC_GPIO_PIN_COUNT) {
     ledc_channel_handle_t *bus = (ledc_channel_handle_t *)perimanGetPinBus(pin, ESP32_BUS_TYPE_LEDC);
@@ -799,6 +851,16 @@ void analogWrite(uint8_t pin, int value) {
         log_e("analogWrite setup failed (freq = %d, resolution = %u). Try setting different resolution or frequency", analog_frequency, analog_resolution);
         return;
       }
+      bus = (ledc_channel_handle_t *)perimanGetPinBus(pin, ESP32_BUS_TYPE_LEDC);
+    }
+    if (bus == NULL) {
+      return;
+    }
+    // Arduino duty is 0 .. (2^resolution) - 1; LEDC hardware is 0 .. (2^resolution).
+    // Map Arduino max (and overflow) to LEDC full-on.
+    uint32_t arduino_max = (1U << bus->channel_resolution) - 1;
+    if ((uint32_t)value >= arduino_max) {
+      value = (int)(arduino_max + 1);
     }
     ledcWrite(pin, value);
   }

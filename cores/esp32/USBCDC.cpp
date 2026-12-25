@@ -20,6 +20,9 @@
 
 #include "esp32-hal-tinyusb.h"
 #include "rom/ets_sys.h"
+#if CONFIG_IDF_TARGET_ESP32S2
+#include "device/usbd_pvt.h"
+#endif
 
 ESP_EVENT_DEFINE_BASE(ARDUINO_USB_CDC_EVENTS);
 esp_err_t arduino_usb_event_post(esp_event_base_t event_base, int32_t event_id, void *event_data, size_t event_data_size, TickType_t ticks_to_wait);
@@ -27,10 +30,21 @@ esp_err_t arduino_usb_event_handler_register_with(esp_event_base_t event_base, i
 
 USBCDC *devices[CFG_TUD_CDC];
 
+__attribute__((weak)) bool tud_cdc_0_use_notify() {
+  return false;
+}
+
 static uint16_t load_cdc_descriptor(uint8_t *dst, uint8_t *itf) {
   uint8_t str_index = tinyusb_add_string_descriptor("TinyUSB CDC");
+  uint8_t ep_ntfy = 0x85;
+  if (tud_cdc_0_use_notify()) {
+    uint8_t ntfy = tinyusb_get_free_in_endpoint();
+    if (ntfy) {
+      ep_ntfy = 0x80 | ntfy;
+    }
+  }
   uint8_t descriptor[TUD_CDC_DESC_LEN] = {// Interface number, string index, EP notification address and size, EP data address (out, in) and size.
-                                          TUD_CDC_DESCRIPTOR(*itf, str_index, 0x85, CFG_TUD_ENDPOINT_SIZE, 0x03, 0x84, CFG_TUD_ENDPOINT_SIZE)
+                                          TUD_CDC_DESCRIPTOR(*itf, str_index, ep_ntfy, CFG_TUD_ENDPOINT_SIZE, 0x03, 0x84, CFG_TUD_ENDPOINT_SIZE)
   };
   *itf += 2;
   memcpy(dst, descriptor, TUD_CDC_DESC_LEN);
@@ -102,7 +116,7 @@ static void usb_unplugged_cb(void *arg, esp_event_base_t event_base, int32_t eve
 
 USBCDC::USBCDC(uint8_t itfn)
   : itf(itfn), bit_rate(0), stop_bits(0), parity(0), data_bits(0), dtr(false), rts(false), connected(false), reboot_enable(true), rx_queue(NULL), tx_lock(NULL),
-    tx_timeout_ms(250) {
+    tx_timeout_ms(250), notify_ignore_dtr(false) {
   if (itf < CFG_TUD_CDC) {
     if (itf == 0) {
       tinyusb_enable_interface(USB_INTERFACE_CDC, TUD_CDC_DESC_LEN, load_cdc_descriptor);
@@ -213,6 +227,55 @@ enum {
   CDC_LINE_2,
   CDC_LINE_3
 };
+
+#if CONFIG_IDF_TARGET_ESP32S2
+static bool cdc_restart_pending = false;
+
+static void cdc_restart_detach(void *task) {
+  tud_disconnect();
+  xTaskNotifyGive(static_cast<TaskHandle_t>(task));
+}
+
+static void cdc_restart_finish(void *) {
+  usb_persist_restart(RESTART_BOOTLOADER);
+
+  // Reconnect if the restart could not be started.
+  tud_connect();
+  cdc_restart_pending = false;
+}
+
+static void cdc_restart_task(void *) {
+  // Let the host close the port, then detach on the TinyUSB task.
+  vTaskDelay(pdMS_TO_TICKS(100));
+  usbd_defer_func(cdc_restart_detach, xTaskGetCurrentTaskHandle(), false);
+  ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+
+  // The ROM can reuse the port name. Allow for Arduino CLI's 500 ms wait and 250 ms polling.
+  vTaskDelay(pdMS_TO_TICKS(1200));
+  usbd_defer_func(cdc_restart_finish, NULL, false);
+  vTaskDelete(NULL);
+}
+#endif
+
+static void cdc_restart_to_bootloader(bool touch1200) {
+#if CONFIG_IDF_TARGET_ESP32S2
+  // Don't let DTR/RTS bypass a pending detach.
+  if (cdc_restart_pending) {
+    return;
+  }
+  if (touch1200) {
+    cdc_restart_pending = true;
+    if (xTaskCreate(cdc_restart_task, "cdc_restart", 4096, NULL, configMAX_PRIORITIES - 2, NULL) == pdPASS) {
+      return;
+    }
+    cdc_restart_pending = false;
+  }
+#else
+  (void)touch1200;
+#endif
+  usb_persist_restart(RESTART_BOOTLOADER);
+}
+
 void USBCDC::_onLineState(bool _dtr, bool _rts) {
   static uint8_t lineState = CDC_LINE_IDLE;
 
@@ -253,7 +316,10 @@ void USBCDC::_onLineState(bool _dtr, bool _rts) {
       }
     } else if (!dtr && !rts) {
       if (lineState == CDC_LINE_3) {
-        usb_persist_restart(RESTART_BOOTLOADER);
+#if CONFIG_IDF_TARGET_ESP32S2
+        lineState = CDC_LINE_IDLE;
+#endif
+        cdc_restart_to_bootloader(false);
       } else {
         lineState = CDC_LINE_IDLE;
       }
@@ -279,9 +345,9 @@ void USBCDC::_onLineState(bool _dtr, bool _rts) {
 
 void USBCDC::_onLineCoding(uint32_t _bit_rate, uint8_t _stop_bits, uint8_t _parity, uint8_t _data_bits) {
   if (bit_rate != _bit_rate || data_bits != _data_bits || stop_bits != _stop_bits || parity != _parity) {
-    // ArduinoIDE sends LineCoding with 1200bps baud to reset the device
+    // 1200 bps requests a bootloader reset.
     if (reboot_enable && _bit_rate == 1200) {
-      usb_persist_restart(RESTART_BOOTLOADER);
+      cdc_restart_to_bootloader(true);
     } else {
       bit_rate = _bit_rate;
       data_bits = _data_bits;
@@ -453,6 +519,30 @@ uint32_t USBCDC::baudRate() {
   return bit_rate;
 }
 
+bool USBCDC::notifyState(bool dcd, bool dsr, bool brk) {
+#if CFG_TUD_CDC_NOTIFY
+  if (itf >= CFG_TUD_CDC) {
+    return false;
+  }
+  if (!notify_ignore_dtr && !tud_cdc_n_connected(itf)) {
+    return false;
+  }
+  cdc_notify_uart_state_t state;
+  state.value = 0;
+  state.dcd = dcd;
+  state.dsr = dsr;
+  state.brk = brk;
+  return tud_cdc_n_notify_uart_state(itf, &state);
+#else
+  log_e("CFG_TUD_CDC_NOTIFY is not enabled");
+  return false;
+#endif
+}
+
+void USBCDC::notifyStateIgnoreDtr(bool ignore) {
+  notify_ignore_dtr = ignore;
+}
+
 void USBCDC::setDebugOutput(bool en) {
   if (itf) {
     return;
@@ -476,6 +566,17 @@ USBCDC::operator bool() const {
 #if !ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT  // Native USB CDC selected
 // USBSerial is always available to be used
 USBCDC USBSerial(0);
+
+#if !defined(NO_GLOBAL_INSTANCES) && !defined(NO_GLOBAL_SERIAL)
+// Used by loopTask for USB CDC events
+extern void USBSerialEvent(void) __attribute__((weak));
+
+extern "C" void arduinoUSBSerialEventRun(void) {
+  if (USBSerialEvent && USBSerial.available()) {
+    USBSerialEvent();
+  }
+}
+#endif
 #endif
 
 #endif /* CONFIG_TINYUSB_CDC_ENABLED */

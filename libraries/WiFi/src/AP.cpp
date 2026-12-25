@@ -7,7 +7,7 @@
 #include "WiFi.h"
 #include "WiFiGeneric.h"
 #include "WiFiAP.h"
-#if SOC_WIFI_SUPPORTED || CONFIG_ESP_WIFI_REMOTE_ENABLED
+#if SOC_WIFI_SUPPORTED || CONFIG_ESP_HOSTED_ENABLED
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -181,14 +181,14 @@ bool APClass::onEnable() {
 bool APClass::onDisable() {
   Network.removeEvent(_wifi_ap_event_handle);
   _wifi_ap_event_handle = 0;
-  // we just set _esp_netif to NULL here, so destroyNetif() does not try to destroy it.
-  // That would be done by WiFi.enableAP(false) if STA is not enabled, or when it gets disabled
-  _esp_netif = NULL;
-  destroyNetif();
   if (_ap_ev_instance != NULL) {
     esp_event_handler_unregister(WIFI_EVENT, ESP_EVENT_ANY_ID, &_ap_event_cb);
     _ap_ev_instance = NULL;
   }
+  // we just set _esp_netif to NULL here, so destroyNetif() does not try to destroy it.
+  // That would be done by WiFi.enableAP(false) if STA is not enabled, or when it gets disabled
+  _esp_netif = NULL;
+  destroyNetif();
   return true;
 }
 
@@ -358,8 +358,11 @@ String APClass::SSID(void) const {
     return String();
   }
   wifi_config_t info;
-  if (!esp_wifi_get_config(WIFI_IF_AP, &info)) {
-    return String(reinterpret_cast<char *>(info.ap.ssid));
+  char ssid[33];
+  if (esp_wifi_get_config(WIFI_IF_AP, &info) == ESP_OK) {
+    memcpy(ssid, info.ap.ssid, 32);
+    ssid[32] = 0;
+    return String(reinterpret_cast<char *>(ssid));
   }
   return String();
 }
@@ -386,7 +389,10 @@ size_t APClass::printDriverInfo(Print &out) const {
     return bytes;
   }
   bytes += out.print(",");
-  bytes += out.print((const char *)info.ap.ssid);
+  char ssid[33];
+  memcpy(ssid, info.ap.ssid, 32);
+  ssid[32] = 0;
+  bytes += out.print((const char *)ssid);
   bytes += out.print(",CH:");
   bytes += out.print(info.ap.channel);
 

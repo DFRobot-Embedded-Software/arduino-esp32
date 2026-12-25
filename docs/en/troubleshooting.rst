@@ -17,19 +17,19 @@ Here are the common issues during the installation.
 Slow or unstable downloads
 **************************
 
-Users in China might have troubles with connection and download speeds using GitHub. Please use our Jihulab mirror as the repository source:
+Users in China might have troubles with connection and download speeds using GitHub. Please use our China mirror as the repository source:
 
-`https://jihulab.com/esp-mirror/espressif/arduino-esp32.git <https://jihulab.com/esp-mirror/espressif/arduino-esp32.git>`_
+`https://git.espressif.com.cn/espressif/arduino-esp32.git <https://git.espressif.com.cn/espressif/arduino-esp32.git>`_
 
 JSON files for the boards manager are available here:
 
 - Stable release::
 
-   https://jihulab.com/esp-mirror/espressif/arduino-esp32/-/raw/gh-pages/package_esp32_index_cn.json
+   https://git.espressif.com.cn/espressif/arduino-esp32/raw/branch/gh-pages/package_esp32_index_cn.json
 
 - Development release::
 
-   https://jihulab.com/esp-mirror/espressif/arduino-esp32/-/raw/gh-pages/package_esp32_dev_index_cn.json
+   https://git.espressif.com.cn/espressif/arduino-esp32/raw/branch/gh-pages/package_esp32_dev_index_cn.json
 
 Building
 --------
@@ -111,7 +111,7 @@ What works on IDE 1.x (reference patterns)
 
 These patterns are known to expand correctly:
 
-* **Board-scoped** names from ``boards.txt``: ``{upload.speed}``, ``{upload.flags}``, ``{build.mcu}``, ``{upload.erase_cmd}``, etc.
+* **Board-scoped** names from ``boards.txt``: ``{upload.speed}``, ``{upload.flags}``, ``{upload.erase_cmd}``, ``{build.mcu}``, etc. Each ``esptool_py`` board must define ``upload.erase_cmd=`` at board level (empty by default); the EraseFlash menu overrides it with ``-e``.
 * **Runtime** keys set when you select the board/port: ``{runtime.platform.path}``, ``{serial.port}``, ``{build.path}`` (set on upload).
 * **Tool shorthands** for the **selected** ``upload.tool`` only, e.g. ``{path}``, ``{cmd}``, ``{upload.pattern_args}``, ``{network_cmd}`` (from ``tools.esptool_py.network_cmd``).
 

@@ -1,0 +1,17 @@
+tags:
+  - two_duts
+
+fqbn_append: PartitionScheme=huge_app
+
+multi_device:
+  device0: leader
+  device1: child
+
+platforms:
+  wokwi: false
+  qemu: false
+
+# This suite needs native IEEE 802.15.4 on both DUTs, not an ESP-Hosted radio.
+requires:
+  - CONFIG_OPENTHREAD_ENABLED=y
+  - CONFIG_SOC_IEEE802154_SUPPORTED=y

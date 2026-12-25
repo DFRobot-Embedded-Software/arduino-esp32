@@ -22,6 +22,7 @@ void setup() {
   Serial.println();
 
   camera_config_t config;
+  memset(&config, 0, sizeof(camera_config_t));
   config.ledc_channel = LEDC_CHANNEL_0;
   config.ledc_timer = LEDC_TIMER_0;
   config.pin_d0 = Y2_GPIO_NUM;
@@ -48,6 +49,7 @@ void setup() {
   config.fb_location = CAMERA_FB_IN_PSRAM;
   config.jpeg_quality = 12;
   config.fb_count = 1;
+  config.jpeg_buffer_size = 0;
 
   // if PSRAM IC present, init with UXGA resolution and higher JPEG quality
   //                      for larger pre-allocated frame buffer.

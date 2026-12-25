@@ -90,6 +90,10 @@ bool uartIsDriverInstalled(uart_t *uart);
 // Can be called before or after begin()
 bool uartSetPins(uint8_t uart_num, int8_t rxPin, int8_t txPin, int8_t ctsPin, int8_t rtsPin);
 
+// Registers the UART0 console pads (GPIO numbers) with Peripheral Manager at startup, before any driver is
+// installed, so another peripheral taking either pad releases the UART route on it. Called by loopTask.
+void uartRegisterConsolePins(int8_t rxPin, int8_t txPin);
+
 // helper functions
 int8_t uart_get_RxPin(uint8_t uart_num);
 int8_t uart_get_TxPin(uint8_t uart_num);
@@ -133,6 +137,9 @@ bool uartSetIrdaDirection(uart_t *uart, esp32_uart_irda_direction_t irdaDirectio
 // UART_SCLK_REF_TICK     :: ESP32 and ESP32-S2
 // Note: ESP32-C6, C61, ESP32-P4 and ESP32-C5 have LP UART that will use only LP_UART_SCLK_LP_FAST (RTC_FAST) or LP_UART_SCLK_XTAL_D2 (XTAL/2) as Clock Source
 bool uartSetClockSource(uint8_t uartNum, uart_sclk_t clkSrc);
+
+// Must be set before uartBegin(); no effect after the driver is running
+bool uartEnableRxInternalPull(uint8_t uartNum, bool enable);
 
 void uartStartDetectBaudrate(uart_t *uart);
 unsigned long uartDetectBaudrate(uart_t *uart);

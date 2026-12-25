@@ -51,6 +51,7 @@ NetworkClientSecure::NetworkClientSecure() {
   _psKey = NULL;
   next = NULL;
   _alpn_protos = NULL;
+  _cipher_list = NULL;
   _use_ca_bundle = false;
 }
 
@@ -84,6 +85,8 @@ NetworkClientSecure::NetworkClientSecure(int sock) {
   _psKey = NULL;
   next = NULL;
   _alpn_protos = NULL;
+  _use_ca_bundle = false;
+  _cipher_list = NULL;
 }
 
 NetworkClientSecure::~NetworkClientSecure() {
@@ -102,6 +105,7 @@ void NetworkClientSecure::stop() {
   stop_ssl_socket(sslclient.get());
 
   _connected = false;
+  _sse = false;
   sslclient->peek_buf = -1;
   _lastReadTimeout = 0;
   _lastWriteTimeout = 0;
@@ -137,7 +141,7 @@ int NetworkClientSecure::connect(IPAddress ip, uint16_t port, const char *CA_cer
 
 int NetworkClientSecure::connect(const char *host, uint16_t port, const char *CA_cert, const char *cert, const char *private_key) {
   IPAddress address;
-  if (!Network.hostByName(host, address)) {
+  if (Network.hostByName(host, address) != 1) {
     return 0;
   }
 
@@ -145,7 +149,9 @@ int NetworkClientSecure::connect(const char *host, uint16_t port, const char *CA
 }
 
 int NetworkClientSecure::connect(IPAddress ip, uint16_t port, const char *host, const char *CA_cert, const char *cert, const char *private_key) {
-  int ret = start_ssl_client(sslclient.get(), ip, port, host, _timeout, CA_cert, _use_ca_bundle, cert, private_key, NULL, NULL, _use_insecure, _alpn_protos);
+  int ret = start_ssl_client(
+    sslclient.get(), ip, port, host, _timeout, CA_cert, _use_ca_bundle, cert, private_key, NULL, NULL, _use_insecure, _alpn_protos, _cipher_list
+  );
 
   if (ret >= 0 && !_stillinPlainStart) {
     ret = ssl_starttls_handshake(sslclient.get());
@@ -189,11 +195,12 @@ int NetworkClientSecure::connect(const char *host, uint16_t port, const char *ps
   log_v("start_ssl_client with PSK");
 
   IPAddress address;
-  if (!Network.hostByName(host, address)) {
+  if (Network.hostByName(host, address) != 1) {
     return 0;
   }
 
-  int ret = start_ssl_client(sslclient.get(), address, port, host, _timeout, NULL, false, NULL, NULL, pskIdent, psKey, _use_insecure, _alpn_protos);
+  int ret =
+    start_ssl_client(sslclient.get(), address, port, host, _timeout, NULL, false, NULL, NULL, pskIdent, psKey, _use_insecure, _alpn_protos, _cipher_list);
   sslclient->last_error = ret;
   if (ret < 0) {
     log_e("start_ssl_client: connect failed %d", ret);
@@ -217,9 +224,9 @@ size_t NetworkClientSecure::write(uint8_t data) {
 }
 
 int NetworkClientSecure::read() {
-  uint8_t data = -1;
+  uint8_t data;
   int res = read(&data, 1);
-  return res < 0 ? res : data;
+  return res <= 0 ? -1 : data;
 }
 
 size_t NetworkClientSecure::write(const uint8_t *buf, size_t size) {
@@ -268,14 +275,18 @@ int NetworkClientSecure::read(uint8_t *buf, size_t size) {
     }
   }
 
-  int peeked = 0, res = -1;
-  int avail = available();
-  if ((!buf && size) || avail <= 0) {
+  if (!buf && size) {
     return -1;
   }
-  if (!size) {
-    return 0;
+
+  int avail = available();
+  if (!size || avail <= 0) {
+    // A live TLS connection can have no application bytes ready (e.g. after
+    // processing tickets). readBytes() retries on zero, but stops on errors.
+    return _connected ? 0 : -1;
   }
+
+  int peeked = 0;
   if (sslclient->peek_buf >= 0) {
     buf[0] = sslclient->peek_buf;
     sslclient->peek_buf = -1;
@@ -287,10 +298,15 @@ int NetworkClientSecure::read(uint8_t *buf, size_t size) {
     buf++;
     peeked = 1;
   }
-  res = get_ssl_receive(sslclient.get(), buf, size);
+  int res = get_ssl_receive(sslclient.get(), buf, size);
 
+  if (ssl_io_should_retry(res)) {
+    return peeked;
+  }
   if (res < 0) {
-    log_e("Closing connection on failed read");
+    if (res != MBEDTLS_ERR_SSL_CONN_EOF && res != MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+      log_e("Closing connection on failed read");
+    }
     stop();
     return peeked ? peeked : res;
   }
@@ -302,20 +318,22 @@ int NetworkClientSecure::available() {
     return peek_net_receive(sslclient.get(), 0);
   }
 
-  int peeked = (sslclient->peek_buf >= 0), res = -1;
+  const int peeked = sslclient->peek_buf;
+  const int peeked_count = peeked >= 0 ? 1 : 0;
   if (!_connected) {
-    return peeked;
+    return peeked_count;
   }
-  res = data_to_read(sslclient.get());
+  int res = data_to_read(sslclient.get());
 
-  if (res < 0 && !_stillinPlainStart) {
-    if (res != MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+  if (res < 0) {
+    if (res != MBEDTLS_ERR_SSL_CONN_EOF && res != MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
       log_e("Closing connection on failed available check");
     }
     stop();
-    return peeked;
+    sslclient->peek_buf = peeked;  // A byte cached earlier is still readable after EOF.
+    return peeked_count;
   }
-  return res + peeked;
+  return res + peeked_count;
 }
 
 uint8_t NetworkClientSecure::connected() {
@@ -323,7 +341,22 @@ uint8_t NetworkClientSecure::connected() {
     uint8_t dummy = 0;
     read(&dummy, 0);
   }
-  return _connected;
+  // Like NetworkClient, report connected until buffered input is drained.
+  return _connected || sslclient->peek_buf >= 0;
+}
+
+const char *NetworkClientSecure::getProtocolVersion() const {
+  if (!_connected || _stillinPlainStart || !sslclient || !mbedtls_ssl_is_handshake_over(&sslclient->ssl_ctx)) {
+    return nullptr;
+  }
+  return mbedtls_ssl_get_version(&sslclient->ssl_ctx);
+}
+
+const char *NetworkClientSecure::getCipherSuite() const {
+  if (!_connected || _stillinPlainStart || !sslclient || !mbedtls_ssl_is_handshake_over(&sslclient->ssl_ctx)) {
+    return nullptr;
+  }
+  return mbedtls_ssl_get_ciphersuite(&sslclient->ssl_ctx);
 }
 
 void NetworkClientSecure::setInsecure() {
@@ -332,6 +365,9 @@ void NetworkClientSecure::setInsecure() {
   _private_key = NULL;
   _pskIdent = NULL;
   _psKey = NULL;
+  _use_ca_bundle = false;
+  // Not attach_ssl_certificate_bundle(): it references esp_crt_bundle_attach and would link the CA bundle.
+  sslclient->bundle_attach_cb = NULL;
   _use_insecure = true;
 }
 
@@ -349,11 +385,23 @@ void NetworkClientSecure::setCACertBundle(const uint8_t *bundle, size_t size) {
     esp_crt_bundle_set(bundle, size);
     attach_ssl_certificate_bundle(sslclient.get(), true);
     _use_ca_bundle = true;
+    _use_insecure = false;
   } else {
     esp_crt_bundle_detach(NULL);
     attach_ssl_certificate_bundle(sslclient.get(), false);
     _use_ca_bundle = false;
   }
+}
+
+void NetworkClientSecure::useBuiltinCACertBundle() {
+  if (_ca_cert_free && _CA_cert) {
+    free((void *)_CA_cert);
+    _ca_cert_free = false;
+  }
+  _CA_cert = NULL;
+  attach_ssl_certificate_bundle(sslclient.get(), true);
+  _use_ca_bundle = true;
+  _use_insecure = false;
 }
 
 void NetworkClientSecure::setCertificate(const char *client_ca) {
@@ -453,6 +501,10 @@ void NetworkClientSecure::setHandshakeTimeout(unsigned long handshake_timeout) {
 
 void NetworkClientSecure::setAlpnProtocols(const char **alpn_protos) {
   _alpn_protos = alpn_protos;
+}
+
+void NetworkClientSecure::setCiphers(const int *ciphersuites) {
+  _cipher_list = ciphersuites;
 }
 
 int NetworkClientSecure::fd() const {
